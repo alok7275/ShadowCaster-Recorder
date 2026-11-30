@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "shadowcast_recorder",
+  "version": "${version}",
+  "name": "ShadowCast Recorder",
+  "description": "Simple in-game video recorder. Record, Pause and Stop buttons on the title screen and the pause menu. Saves MP4 files, no extra programs needed.",
+  "authors": ["ShadowCasterFX"],
+  "license": "All-Rights-Reserved",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.shadowcasterfx.recorder.RecorderClient"]
+  },
+  "mixins": ["shadowcast_recorder.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.10",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
