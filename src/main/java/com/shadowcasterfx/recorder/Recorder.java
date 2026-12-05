@@ -243,11 +243,12 @@ public final class Recorder {
             out.write(tmp, 0, size);
         });
         try {
-            if (!STBImageWrite.stbi_write_jpg_to_func(callback, 0L, w, h, 4, rgba, quality)) {
-                throw new IOException("JPEG encoding failed");
-            }
+            STBImageWrite.stbi_write_jpg_to_func(callback, 0L, w, h, 4, rgba, quality);
         } finally {
             callback.free();
+        }
+        if (out.size() == 0) {
+            throw new IOException("JPEG encoding failed");
         }
         return out.toByteArray();
     }
