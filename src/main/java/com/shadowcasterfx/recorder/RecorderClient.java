@@ -42,13 +42,13 @@ public class RecorderClient implements ClientModInitializer {
             widgets.add(stop);
             widgets.add(pause);
 
+            ButtonWidget settings = ButtonWidget.builder(Text.literal("Settings"), b -> client.setScreen(new SettingsScreen(screen)))
+                    .dimensions(4, title ? 52 : 28, 100, 20).build();
+            widgets.add(settings);
             if (title) {
                 ButtonWidget open = ButtonWidget.builder(Text.literal("Open folder"), b -> openFolder())
                         .dimensions(4, 28, 100, 20).build();
-                ButtonWidget choose = ButtonWidget.builder(Text.literal("Set folder"), b -> client.setScreen(new FolderScreen(screen)))
-                        .dimensions(4, 52, 100, 20).build();
                 widgets.add(open);
-                widgets.add(choose);
             }
 
             Runnable refresh = () -> {

@@ -9,7 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
-/** Settings stored in config/shadowcast_recorder.json. */
+/** Settings stored in config/shadowcast_recorder.json (also editable in the in-game Settings screen). */
 public final class RecorderConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static RecorderConfig instance = new RecorderConfig();
@@ -18,12 +18,12 @@ public final class RecorderConfig {
     public String folder = "";
     /** Frames per second, 5 to 60. */
     public int fps = 30;
-    /** 1 = full window size, 2 = half size (lighter on weak PCs and phones), 3 = third. */
-    public int scaleDown = 1;
-    /** JPEG quality 30 to 100. Higher = better picture and bigger files. */
-    public int jpegQuality = 85;
+    /** Video height in pixels (120 to 1080). 0 = same as the game window. */
+    public int height = 720;
+    /** JPEG quality 30 to 100 = the "bitrate" setting. Higher = better picture and bigger files. */
+    public int jpegQuality = 80;
     /** Frames that may wait for encoding. Higher uses more RAM. */
-    public int bufferFrames = 6;
+    public int bufferFrames = 4;
     /** Encoder threads. 0 = automatic. */
     public int threads = 0;
 
@@ -40,9 +40,9 @@ public final class RecorderConfig {
 
     private void clamp() {
         fps = Math.max(5, Math.min(60, fps));
-        scaleDown = Math.max(1, Math.min(4, scaleDown));
+        if (height != 0) height = Math.max(120, Math.min(2160, height));
         jpegQuality = Math.max(30, Math.min(100, jpegQuality));
-        bufferFrames = Math.max(2, Math.min(16, bufferFrames));
+        bufferFrames = Math.max(2, Math.min(12, bufferFrames));
         threads = Math.max(0, Math.min(8, threads));
         if (folder == null) folder = "";
     }

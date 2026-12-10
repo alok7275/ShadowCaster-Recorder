@@ -5,6 +5,8 @@ import net.minecraft.client.gl.Framebuffer;
 import net.minecraft.client.toast.SystemToast;
 import net.minecraft.text.Text;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.stb.STBIWriteCallback;
 import org.lwjgl.stb.STBImageWrite;
@@ -26,10 +28,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
- * Records the game picture (title screen, menus and the game itself) into an MP4 file.
- * Each frame is read from the main framebuffer, compressed to JPEG with the STB library that Minecraft already
- * ships, and written into the file by a background thread. No extra programs are needed.
- * Video only (no sound).
+ * Records the game picture (title screen, menus and the game itself) into an MP4 file. Video only (no sound).
+ *
+ * To keep the game smooth the picture is read back asynchronously (two pixel buffers, so the graphics card is never
+ * waited for), copied quickly, and everything heavy (resizing and JPEG compression with the STB library that
+ * Minecraft already ships) runs in low-priority background threads.
  */
 public final class Recorder {
     public static final Recorder I = new Recorder();
@@ -48,6 +51,7 @@ public final class Recorder {
 
     private static final Job POISON = new Job(null, 0);
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss");
+    private static final int MAX_REPEAT = 30;
 
     private volatile State state = State.IDLE;
     private volatile boolean writeFailed = false;
@@ -55,13 +59,18 @@ public final class Recorder {
 
     private ExecutorService encoders;
     private LinkedBlockingQueue<Job> jobs;
-    private BlockingQueue<ByteBuffer> pool;
+    private BlockingQueue<ByteBuffer> rawPool;
     private Thread writer;
     private Mp4Writer mp4;
-    private ByteBuffer readBuf;
     private Path outFile;
 
-    private int srcW, srcH, outW, outH, scale, fps, quality;
+    private final int[] pbos = new int[2];
+    private boolean pbosCreated = false;
+    private int nextPbo = 0, pendingPbo = -1, pendingRepeat = 0;
+    private int owed = 0;
+
+    private int srcW, srcH, outW, outH, fps, quality;
+    private int[] xMap;
     private long startNanos, pausedNanos, pauseStart, queuedFrames, dropped;
 
     private Recorder() {
@@ -79,15 +88,17 @@ public final class Recorder {
         Framebuffer fb = client.getFramebuffer();
         srcW = fb.textureWidth;
         srcH = fb.textureHeight;
-        scale = cfg.scaleDown;
         fps = cfg.fps;
         quality = cfg.jpegQuality;
-        outW = (srcW / scale) & ~1;
-        outH = (srcH / scale) & ~1;
-        if (outW < 2 || outH < 2) {
-            toast(client, "Recorder", "Window is too small to record.");
-            return;
+
+        outH = (cfg.height <= 0 || cfg.height >= srcH) ? srcH : cfg.height;
+        outH = Math.max(2, outH & ~1);
+        outW = Math.max(2, ((int) Math.round(srcW * (double) outH / srcH)) & ~1);
+        xMap = new int[outW];
+        for (int ox = 0; ox < outW; ox++) {
+            xMap[ox] = Math.min(srcW - 1, (int) ((ox + 0.5) * srcW / outW));
         }
+
         try {
             Path dir = cfg.resolvedFolder();
             Files.createDirectories(dir);
@@ -97,16 +108,20 @@ public final class Recorder {
             toast(client, "Recorder", "Could not create the video file: " + e.getMessage());
             return;
         }
+
         int threads = cfg.threads > 0 ? cfg.threads : Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
-        readBuf = ByteBuffer.allocateDirect(srcW * srcH * 4).order(ByteOrder.nativeOrder());
-        pool = new ArrayBlockingQueue<>(cfg.bufferFrames);
+        int rawBytes = srcW * srcH * 4;
+        rawPool = new ArrayBlockingQueue<>(cfg.bufferFrames);
         for (int i = 0; i < cfg.bufferFrames; i++) {
-            pool.add(ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder()));
+            rawPool.add(ByteBuffer.allocateDirect(rawBytes).order(ByteOrder.nativeOrder()));
         }
+        createPbos(rawBytes);
+
         jobs = new LinkedBlockingQueue<>();
         encoders = Executors.newFixedThreadPool(threads, r -> {
             Thread t = new Thread(r, "ShadowCast-Encoder");
             t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
             return t;
         });
         writeFailed = false;
@@ -114,8 +129,13 @@ public final class Recorder {
         queuedFrames = 0;
         dropped = 0;
         pausedNanos = 0;
+        nextPbo = 0;
+        pendingPbo = -1;
+        pendingRepeat = 0;
+        owed = 0;
         writer = new Thread(this::writerLoop, "ShadowCast-Writer");
         writer.setDaemon(true);
+        writer.setPriority(Thread.MIN_PRIORITY);
         writer.start();
         startNanos = System.nanoTime();
         state = State.RECORDING;
@@ -140,6 +160,7 @@ public final class Recorder {
         } catch (InterruptedException ignored) {
         }
         encoders.shutdown();
+        deletePbos();
         String message;
         try {
             mp4.finish();
@@ -148,8 +169,7 @@ public final class Recorder {
             message = "Save failed: " + e.getMessage();
         }
         mp4 = null;
-        readBuf = null;
-        pool = null;
+        rawPool = null;
         if (notify && client != null) toast(client, "Recording saved", message);
     }
 
@@ -161,6 +181,28 @@ public final class Recorder {
             stop(client, false);
             toast(client, "Recorder", why);
         }
+    }
+
+    // ------------------------------------------------------------------ pixel buffers (render thread)
+
+    private void createPbos(int bytes) {
+        int prev = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
+        for (int i = 0; i < pbos.length; i++) {
+            pbos[i] = GL15.glGenBuffers();
+            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, pbos[i]);
+            GL15.glBufferData(GL21.GL_PIXEL_PACK_BUFFER, (long) bytes, GL15.GL_STREAM_READ);
+        }
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, prev);
+        pbosCreated = true;
+    }
+
+    private void deletePbos() {
+        if (!pbosCreated) return;
+        try {
+            for (int id : pbos) GL15.glDeleteBuffers(id);
+        } catch (Throwable ignored) {
+        }
+        pbosCreated = false;
     }
 
     // ------------------------------------------------------------------ frame capture (render thread)
@@ -177,61 +219,102 @@ public final class Recorder {
             resized = true;
             return;
         }
-        ByteBuffer dst = pool.poll();
-        if (dst == null) {   // encoder is behind: skip this frame, the next one will be repeated to keep real time
-            dropped++;
-            return;
-        }
 
-        int prev = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int prevPack = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
+        int prevRead = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+
+        // 1) take the picture that was requested last time (the graphics card has had a whole frame to finish it)
+        if (pendingPbo >= 0) collectPending();
+
+        // 2) ask the graphics card for this frame, without waiting for it
+        int issue = nextPbo;
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fb.fbo);
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, pbos[issue]);
         GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
-        readBuf.clear();
-        GL11.glReadPixels(0, 0, srcW, srcH, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, readBuf);
+        GL11.glReadPixels(0, 0, srcW, srcH, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
         GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
-        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prev);
+        pendingPbo = issue;
+        pendingRepeat = (int) Math.min(missing, MAX_REPEAT);
+        queuedFrames += pendingRepeat;
+        nextPbo = 1 - issue;
 
-        copyFlipped(dst);
-
-        final int w = outW, h = outH, q = quality;
-        final ByteBuffer buffer = dst;
-        final BlockingQueue<ByteBuffer> returnTo = pool;
-        Future<byte[]> future = encoders.submit(() -> {
-            try {
-                return encodeJpeg(buffer, w, h, q);
-            } finally {
-                buffer.clear();
-                returnTo.offer(buffer);
-            }
-        });
-        int repeat = (int) Math.min(missing, 8);
-        jobs.add(new Job(future, repeat));
-        queuedFrames += repeat;
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, prevPack);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevRead);
     }
 
-    /** OpenGL gives the picture upside down; copy it into dst the right way up (and smaller if scaleDown > 1). */
-    private void copyFlipped(ByteBuffer dst) {
-        if (scale == 1 && outW == srcW && outH == srcH) {
-            int rowBytes = srcW * 4;
-            for (int oy = 0; oy < outH; oy++) {
-                int srcRow = srcH - 1 - oy;
-                ByteBuffer row = readBuf.duplicate();
-                row.limit((srcRow + 1) * rowBytes).position(srcRow * rowBytes);
-                dst.position(oy * rowBytes);
-                dst.put(row);
+    /** Copies the pending pixel buffer into a raw frame buffer and hands it to the encoder threads. */
+    private void collectPending() {
+        int idx = pendingPbo;
+        int repeat = pendingRepeat;
+        pendingPbo = -1;
+
+        ByteBuffer raw = rawPool.poll();
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, pbos[idx]);
+        ByteBuffer mapped = GL30.glMapBufferRange(GL21.GL_PIXEL_PACK_BUFFER, 0L, (long) (srcW * srcH * 4), GL30.GL_MAP_READ_BIT);
+        if (mapped == null || raw == null) {
+            // could not take this frame: remember it so the video keeps the right length
+            if (mapped != null) GL15.glUnmapBuffer(GL21.GL_PIXEL_PACK_BUFFER);
+            if (raw != null) rawPool.offer(raw);
+            dropped++;
+            owed = Math.min(MAX_REPEAT, owed + repeat);
+            return;
+        }
+        raw.clear();
+        raw.put(mapped);
+        raw.flip();
+        GL15.glUnmapBuffer(GL21.GL_PIXEL_PACK_BUFFER);
+
+        final int totalRepeat = Math.min(MAX_REPEAT, repeat + owed);
+        owed = 0;
+        final ByteBuffer frame = raw;
+        final BlockingQueue<ByteBuffer> returnTo = rawPool;
+        final int sw = srcW, sh = srcH, ow = outW, oh = outH, q = quality;
+        final int[] map = xMap;
+        Future<byte[]> future = encoders.submit(() -> {
+            try {
+                return encodeFrame(frame, sw, sh, ow, oh, map, q);
+            } finally {
+                frame.clear();
+                returnTo.offer(frame);
             }
-            dst.clear();
+        });
+        jobs.add(new Job(future, totalRepeat));
+    }
+
+    // ------------------------------------------------------------------ work done in background threads
+
+    private static final ThreadLocal<ByteBuffer> OUT_BUFFER = new ThreadLocal<>();
+
+    private static byte[] encodeFrame(ByteBuffer raw, int sw, int sh, int ow, int oh, int[] xMap, int quality) throws IOException {
+        ByteBuffer out = OUT_BUFFER.get();
+        if (out == null || out.capacity() != ow * oh * 4) {
+            out = ByteBuffer.allocateDirect(ow * oh * 4).order(ByteOrder.nativeOrder());
+            OUT_BUFFER.set(out);
+        }
+        out.clear();
+        if (ow == sw && oh == sh) {
+            int rowBytes = sw * 4;
+            for (int oy = 0; oy < oh; oy++) {
+                int srcRow = sh - 1 - oy;                     // OpenGL pictures are upside down
+                ByteBuffer row = raw.duplicate();
+                row.limit((srcRow + 1) * rowBytes).position(srcRow * rowBytes);
+                out.position(oy * rowBytes);
+                out.put(row);
+            }
+            out.clear();
         } else {
-            IntBuffer s = readBuf.asIntBuffer();
-            IntBuffer d = dst.asIntBuffer();
-            for (int oy = 0; oy < outH; oy++) {
-                int rowStart = (srcH - 1 - oy * scale) * srcW;
-                int outRow = oy * outW;
-                for (int ox = 0; ox < outW; ox++) {
-                    d.put(outRow + ox, s.get(rowStart + ox * scale));
+            IntBuffer s = raw.asIntBuffer();
+            IntBuffer d = out.asIntBuffer();
+            for (int oy = 0; oy < oh; oy++) {
+                int sy = Math.min(sh - 1, (int) ((oy + 0.5) * sh / oh));
+                int rowStart = (sh - 1 - sy) * sw;
+                int outRow = oy * ow;
+                for (int ox = 0; ox < ow; ox++) {
+                    d.put(outRow + ox, s.get(rowStart + xMap[ox]));
                 }
             }
         }
+        return encodeJpeg(out, ow, oh, quality);
     }
 
     private static byte[] encodeJpeg(ByteBuffer rgba, int w, int h, int quality) throws IOException {
@@ -252,8 +335,6 @@ public final class Recorder {
         }
         return out.toByteArray();
     }
-
-    // ------------------------------------------------------------------ writer thread
 
     private void writerLoop() {
         while (true) {
